@@ -1,0 +1,316 @@
+# =============================================================================
+# GitHub Actions — Blue-Green Deployment to ECS
+# ars-devsecops | Amol Shinde
+# =============================================================================
+
+name: Blue-Green Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        default: 'production'
+        type: choice
+        options: [dev, staging, production]
+      skip_tests:
+        description: 'Skip test stage'
+        type: boolean
+        default: false
+
+env:
+  AWS_REGION:    ap-south-1
+  ECR_REGISTRY:  ${{ secrets.ECR_REGISTRY }}
+  APP_NAME:      my-app
+  IMAGE_TAG:     ${{ github.sha }}
+
+jobs:
+  # ── Job 1: Security & Quality Gate ────────────────────────────────────────
+  security-scan:
+    name: 🔐 Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan for secrets (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: OWASP Dependency Check
+        uses: dependency-check/Dependency-Check_Action@main
+        with:
+          project: ${{ env.APP_NAME }}
+          path: '.'
+          format: 'HTML'
+        continue-on-error: true
+
+      - name: Upload dependency report
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-check-report
+          path: reports/
+
+  # ── Job 2: Build & Test ────────────────────────────────────────────────────
+  build-test:
+    name: 🏗️ Build & Test
+    runs-on: ubuntu-latest
+    needs: security-scan
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK / Node (choose your stack)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+        # OR for Node:
+        # uses: actions/setup-node@v4
+        # with:
+        #   node-version: '20'
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+
+      - name: Build
+        run: |
+          echo "Building application..."
+          # mvn clean package -DskipTests=${{ inputs.skip_tests || 'false' }}
+
+      - name: Run Tests
+        if: ${{ !inputs.skip_tests }}
+        run: |
+          echo "Running tests..."
+          # mvn test
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: target/surefire-reports/
+
+  # ── Job 3: Docker Build & ECR Push ────────────────────────────────────────
+  build-push-image:
+    name: 🐳 Build & Push Image
+    runs-on: ubuntu-latest
+    needs: build-test
+    outputs:
+      image-uri: ${{ steps.build.outputs.image-uri }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag & push image
+        id: build
+        run: |
+          SHORT_SHA=${GITHUB_SHA::8}
+          IMAGE_URI="${{ env.ECR_REGISTRY }}/${{ env.APP_NAME }}:${SHORT_SHA}"
+
+          docker build \
+            --build-arg BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ') \
+            --build-arg GIT_COMMIT=${SHORT_SHA} \
+            -t $IMAGE_URI \
+            -t ${{ env.ECR_REGISTRY }}/${{ env.APP_NAME }}:latest \
+            .
+
+          docker push $IMAGE_URI
+          docker push ${{ env.ECR_REGISTRY }}/${{ env.APP_NAME }}:latest
+
+          echo "image-uri=$IMAGE_URI" >> $GITHUB_OUTPUT
+          echo "✅ Image pushed: $IMAGE_URI"
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ steps.build.outputs.image-uri }}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'HIGH,CRITICAL'
+          exit-code: '0'   # set to '1' to fail on critical findings
+
+      - name: Upload Trivy results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+
+  # ── Job 4: Deploy Green ────────────────────────────────────────────────────
+  deploy-green:
+    name: 🟢 Deploy to Green
+    runs-on: ubuntu-latest
+    needs: build-push-image
+    environment:
+      name: ${{ inputs.environment || 'production' }}-green
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Update ECS Green service
+        run: |
+          IMAGE_URI="${{ needs.build-push-image.outputs.image-uri }}"
+          ENV="${{ inputs.environment || 'production' }}"
+
+          echo "📦 New image: $IMAGE_URI"
+          echo "🌍 Environment: $ENV"
+
+          # Get current task definition
+          TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition ${{ env.APP_NAME }}-${ENV} \
+            --query 'taskDefinition' --output json)
+
+          # Update image in task definition
+          NEW_TASK_DEF=$(echo $TASK_DEF | jq \
+            --arg IMAGE "$IMAGE_URI" \
+            '.containerDefinitions[0].image = $IMAGE |
+             del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,.registeredAt,.registeredBy)')
+
+          # Register new task definition
+          NEW_TASK_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "$NEW_TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "📋 New task definition: $NEW_TASK_ARN"
+
+          # Update green service
+          aws ecs update-service \
+            --cluster ${{ env.APP_NAME }}-${ENV} \
+            --service ${{ env.APP_NAME }}-green \
+            --task-definition $NEW_TASK_ARN \
+            --force-new-deployment
+
+          # Wait for stability
+          echo "⏳ Waiting for green service to stabilise..."
+          aws ecs wait services-stable \
+            --cluster ${{ env.APP_NAME }}-${ENV} \
+            --services ${{ env.APP_NAME }}-green
+
+          echo "✅ Green service is stable"
+
+  # ── Job 5: Health Check ────────────────────────────────────────────────────
+  health-check:
+    name: 🔍 Health Check — Green
+    runs-on: ubuntu-latest
+    needs: deploy-green
+    steps:
+      - name: Run health checks
+        run: |
+          HEALTH_URL="${{ secrets.GREEN_HEALTH_URL }}"
+          MAX_RETRIES=10
+          COUNT=0
+
+          until [ $COUNT -ge $MAX_RETRIES ]; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$HEALTH_URL/health" || echo "000")
+            echo "Attempt $((COUNT+1))/$MAX_RETRIES — HTTP $STATUS"
+
+            if [ "$STATUS" = "200" ]; then
+              echo "✅ Green environment is healthy!"
+              exit 0
+            fi
+
+            COUNT=$((COUNT+1))
+            sleep 15
+          done
+
+          echo "❌ Health check failed after $MAX_RETRIES attempts"
+          exit 1
+
+  # ── Job 6: Approval + Traffic Switch ──────────────────────────────────────
+  promote-to-production:
+    name: 🚀 Promote Green → Production
+    runs-on: ubuntu-latest
+    needs: health-check
+    environment:
+      name: production   # GitHub environment with required reviewers
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Switch ALB traffic → Green
+        run: |
+          echo "🔀 Switching production traffic to Green..."
+
+          # Get ALB listener ARN
+          ALB_ARN=$(aws elbv2 describe-load-balancers \
+            --names ${{ env.APP_NAME }}-production-alb \
+            --query 'LoadBalancers[0].LoadBalancerArn' --output text)
+
+          LISTENER_ARN=$(aws elbv2 describe-listeners \
+            --load-balancer-arn $ALB_ARN \
+            --query 'Listeners[?Port==`443`].ListenerArn' --output text)
+
+          GREEN_TG_ARN=$(aws elbv2 describe-target-groups \
+            --names ${{ env.APP_NAME }}-green-tg \
+            --query 'TargetGroups[0].TargetGroupArn' --output text)
+
+          aws elbv2 modify-listener \
+            --listener-arn $LISTENER_ARN \
+            --default-actions Type=forward,TargetGroupArn=$GREEN_TG_ARN
+
+          echo "✅ Traffic switched to Green — deployment complete!"
+          echo "📦 Live image: ${{ needs.build-push-image.outputs.image-uri }}"
+
+  # ── Job 7: Rollback (on failure) ──────────────────────────────────────────
+  rollback:
+    name: ⏪ Rollback to Blue
+    runs-on: ubuntu-latest
+    needs: [deploy-green, health-check, promote-to-production]
+    if: failure()
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Rollback — Restore Blue traffic
+        run: |
+          echo "🔄 ROLLBACK — Restoring traffic to Blue..."
+
+          ALB_ARN=$(aws elbv2 describe-load-balancers \
+            --names ${{ env.APP_NAME }}-production-alb \
+            --query 'LoadBalancers[0].LoadBalancerArn' --output text)
+
+          LISTENER_ARN=$(aws elbv2 describe-listeners \
+            --load-balancer-arn $ALB_ARN \
+            --query 'Listeners[?Port==`443`].ListenerArn' --output text)
+
+          BLUE_TG_ARN=$(aws elbv2 describe-target-groups \
+            --names ${{ env.APP_NAME }}-blue-tg \
+            --query 'TargetGroups[0].TargetGroupArn' --output text)
+
+          aws elbv2 modify-listener \
+            --listener-arn $LISTENER_ARN \
+            --default-actions Type=forward,TargetGroupArn=$BLUE_TG_ARN
+
+          echo "✅ Rollback complete — Blue is serving production traffic"

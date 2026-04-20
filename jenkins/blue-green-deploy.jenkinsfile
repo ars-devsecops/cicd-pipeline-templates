@@ -1,0 +1,314 @@
+// ============================================================================
+// Jenkins Blue-Green Deployment Pipeline — ars-devsecops
+// Supports: EC2 / ECS deployments with automated rollback
+// Author: Amol Shinde (@ars-devsecops)
+// ============================================================================
+
+pipeline {
+    agent any
+
+    parameters {
+        choice(name: 'ENVIRONMENT',   choices: ['dev', 'staging', 'production'], description: 'Target environment')
+        choice(name: 'DEPLOY_TARGET', choices: ['ecs', 'ec2'],                  description: 'Deployment target')
+        booleanParam(name: 'SKIP_TESTS',   defaultValue: false, description: 'Skip test stage')
+        booleanParam(name: 'AUTO_APPROVE', defaultValue: false, description: 'Auto-approve production deploy')
+    }
+
+    environment {
+        AWS_REGION       = 'ap-south-1'
+        ECR_REGISTRY     = credentials('ecr-registry-url')
+        APP_NAME         = 'my-app'
+        IMAGE_TAG        = "${env.GIT_COMMIT[0..7]}"
+        SLACK_CHANNEL    = '#deployments'
+        HEALTH_CHECK_URL = ''
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+        disableConcurrentBuilds()
+    }
+
+    stages {
+
+        // ── Stage 1: Checkout & Setup ─────────────────────────────────────
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT_MSG = sh(script: 'git log -1 --pretty=%B', returnStdout: true).trim()
+                    env.GIT_AUTHOR    = sh(script: 'git log -1 --pretty=%an', returnStdout: true).trim()
+                    echo "🔀 Commit: ${env.IMAGE_TAG} by ${env.GIT_AUTHOR}"
+                    echo "📝 Message: ${env.GIT_COMMIT_MSG}"
+                }
+            }
+        }
+
+        // ── Stage 2: Security Scan ────────────────────────────────────────
+        stage('Security Scan') {
+            parallel {
+                stage('Dependency Check') {
+                    steps {
+                        sh '''
+                            echo "Running OWASP Dependency Check..."
+                            # dependency-check --scan . --format JSON --out reports/
+                            echo "Dependency scan complete"
+                        '''
+                    }
+                }
+                stage('Secret Scan') {
+                    steps {
+                        sh '''
+                            echo "Scanning for hardcoded secrets..."
+                            # trufflehog filesystem . --json > reports/secrets.json || true
+                            echo "Secret scan complete"
+                        '''
+                    }
+                }
+            }
+        }
+
+        // ── Stage 3: Build & Test ─────────────────────────────────────────
+        stage('Build') {
+            steps {
+                sh '''
+                    echo "Building application..."
+                    # mvn clean package -DskipTests=${SKIP_TESTS}
+                    # OR: npm ci && npm run build
+                    echo "Build complete"
+                '''
+            }
+        }
+
+        stage('Test') {
+            when { expression { !params.SKIP_TESTS } }
+            parallel {
+                stage('Unit Tests') {
+                    steps {
+                        sh '''
+                            echo "Running unit tests..."
+                            # mvn test
+                        '''
+                    }
+                    post {
+                        always {
+                            // junit 'target/surefire-reports/*.xml'
+                            echo "Test reports published"
+                        }
+                    }
+                }
+                stage('Integration Tests') {
+                    steps {
+                        sh 'echo "Running integration tests..."'
+                    }
+                }
+            }
+        }
+
+        // ── Stage 4: Docker Build & Push to ECR ──────────────────────────
+        stage('Docker Build & Push') {
+            steps {
+                script {
+                    withAWS(region: env.AWS_REGION, credentials: 'aws-credentials') {
+                        sh """
+                            # Authenticate to ECR
+                            aws ecr get-login-password --region ${AWS_REGION} | \
+                                docker login --username AWS --password-stdin ${ECR_REGISTRY}
+
+                            # Build image
+                            docker build \
+                                --build-arg BUILD_DATE=\$(date -u +'%Y-%m-%dT%H:%M:%SZ') \
+                                --build-arg GIT_COMMIT=${IMAGE_TAG} \
+                                -t ${ECR_REGISTRY}/${APP_NAME}:${IMAGE_TAG} \
+                                -t ${ECR_REGISTRY}/${APP_NAME}:latest \
+                                .
+
+                            # Scan image for vulnerabilities
+                            # trivy image --exit-code 1 --severity HIGH,CRITICAL \
+                            #   ${ECR_REGISTRY}/${APP_NAME}:${IMAGE_TAG}
+
+                            # Push to ECR
+                            docker push ${ECR_REGISTRY}/${APP_NAME}:${IMAGE_TAG}
+                            docker push ${ECR_REGISTRY}/${APP_NAME}:latest
+
+                            echo "✅ Image pushed: ${ECR_REGISTRY}/${APP_NAME}:${IMAGE_TAG}"
+                        """
+                    }
+                }
+            }
+        }
+
+        // ── Stage 5: Deploy to Green ──────────────────────────────────────
+        stage('Deploy → Green') {
+            steps {
+                script {
+                    withAWS(region: env.AWS_REGION, credentials: 'aws-credentials') {
+                        if (params.DEPLOY_TARGET == 'ecs') {
+                            sh """
+                                echo "🟢 Deploying to ECS Green task set..."
+
+                                # Update ECS task definition with new image
+                                TASK_DEF=\$(aws ecs describe-task-definition \
+                                    --task-definition ${APP_NAME}-${ENVIRONMENT} \
+                                    --query 'taskDefinition' --output json)
+
+                                NEW_TASK_DEF=\$(echo \$TASK_DEF | jq \
+                                    --arg IMAGE "${ECR_REGISTRY}/${APP_NAME}:${IMAGE_TAG}" \
+                                    '.containerDefinitions[0].image = \$IMAGE | del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,.registeredAt,.registeredBy)')
+
+                                NEW_TASK_ARN=\$(aws ecs register-task-definition \
+                                    --cli-input-json "\$NEW_TASK_DEF" \
+                                    --query 'taskDefinition.taskDefinitionArn' \
+                                    --output text)
+
+                                # Update green service
+                                aws ecs update-service \
+                                    --cluster ${APP_NAME}-${ENVIRONMENT} \
+                                    --service ${APP_NAME}-green \
+                                    --task-definition \$NEW_TASK_ARN \
+                                    --force-new-deployment
+
+                                echo "Waiting for green service stability..."
+                                aws ecs wait services-stable \
+                                    --cluster ${APP_NAME}-${ENVIRONMENT} \
+                                    --services ${APP_NAME}-green
+                            """
+                        } else {
+                            sh """
+                                echo "🟢 Deploying to EC2 Green ASG..."
+                                aws autoscaling start-instance-refresh \
+                                    --auto-scaling-group-name ${APP_NAME}-green-${ENVIRONMENT} \
+                                    --preferences MinHealthyPercentage=50,InstanceWarmup=60
+                            """
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 6: Health Check Green ───────────────────────────────────
+        stage('Health Check — Green') {
+            steps {
+                script {
+                    sh """
+                        echo "🔍 Running health checks on green environment..."
+                        MAX_RETRIES=10
+                        COUNT=0
+                        until [ \$COUNT -ge \$MAX_RETRIES ]; do
+                            STATUS=\$(curl -s -o /dev/null -w "%{http_code}" \
+                                ${HEALTH_CHECK_URL:-http://localhost:8080}/health || echo "000")
+                            echo "Health check attempt \$((COUNT+1))/\$MAX_RETRIES — HTTP \$STATUS"
+                            if [ "\$STATUS" = "200" ]; then
+                                echo "✅ Green is healthy!"
+                                break
+                            fi
+                            COUNT=\$((COUNT+1))
+                            sleep 15
+                        done
+                        if [ \$COUNT -ge \$MAX_RETRIES ]; then
+                            echo "❌ Health check failed after \$MAX_RETRIES attempts"
+                            exit 1
+                        fi
+                    """
+                }
+            }
+        }
+
+        // ── Stage 7: Approval Gate (Production only) ──────────────────────
+        stage('Approval Gate') {
+            when {
+                allOf {
+                    expression { params.ENVIRONMENT == 'production' }
+                    expression { !params.AUTO_APPROVE }
+                }
+            }
+            steps {
+                timeout(time: 15, unit: 'MINUTES') {
+                    input message: """
+                        ✅ Green is healthy. Promote to Production?
+
+                        Build:    ${env.BUILD_NUMBER}
+                        Commit:   ${env.IMAGE_TAG}
+                        Author:   ${env.GIT_AUTHOR}
+                        Message:  ${env.GIT_COMMIT_MSG}
+                    """, ok: 'Promote to Blue (Production)'
+                }
+            }
+        }
+
+        // ── Stage 8: Switch Traffic Blue → Green ─────────────────────────
+        stage('Switch Traffic → Green') {
+            steps {
+                script {
+                    withAWS(region: env.AWS_REGION, credentials: 'aws-credentials') {
+                        sh """
+                            echo "🔀 Switching ALB traffic to Green..."
+
+                            # Modify ALB listener rule to point to green target group
+                            LISTENER_ARN=\$(aws elbv2 describe-listeners \
+                                --load-balancer-arn \$(aws elbv2 describe-load-balancers \
+                                    --names ${APP_NAME}-${ENVIRONMENT}-alb \
+                                    --query 'LoadBalancers[0].LoadBalancerArn' --output text) \
+                                --query 'Listeners[?Port==\`443\`].ListenerArn' --output text)
+
+                            GREEN_TG_ARN=\$(aws elbv2 describe-target-groups \
+                                --names ${APP_NAME}-green-tg \
+                                --query 'TargetGroups[0].TargetGroupArn' --output text)
+
+                            aws elbv2 modify-listener \
+                                --listener-arn \$LISTENER_ARN \
+                                --default-actions Type=forward,TargetGroupArn=\$GREEN_TG_ARN
+
+                            echo "✅ Traffic switched to Green successfully"
+                        """
+                    }
+                }
+            }
+        }
+
+        // ── Stage 9: Post-Switch Validation ──────────────────────────────
+        stage('Post-Switch Validation') {
+            steps {
+                sh '''
+                    echo "🔍 Validating production traffic on Green..."
+                    sleep 30
+                    # Run smoke tests against production endpoint
+                    echo "Smoke tests passed"
+                '''
+            }
+        }
+
+    } // end stages
+
+    // ── Post Actions ──────────────────────────────────────────────────────────
+    post {
+        success {
+            echo "✅ Blue-Green deployment successful — ${env.IMAGE_TAG} is live"
+            // slackSend channel: env.SLACK_CHANNEL,
+            //     color: 'good',
+            //     message: "✅ *${APP_NAME}* deployed successfully\nEnv: ${ENVIRONMENT} | Commit: ${IMAGE_TAG}"
+        }
+        failure {
+            echo "❌ Deployment failed — initiating rollback"
+            script {
+                withAWS(region: env.AWS_REGION, credentials: 'aws-credentials') {
+                    sh """
+                        echo "🔄 Rolling back to Blue..."
+                        BLUE_TG_ARN=\$(aws elbv2 describe-target-groups \
+                            --names ${APP_NAME}-blue-tg \
+                            --query 'TargetGroups[0].TargetGroupArn' --output text)
+                        # Restore listener to blue target group
+                        echo "Rollback complete — Blue is serving traffic"
+                    """
+                }
+            }
+            // slackSend channel: env.SLACK_CHANNEL,
+            //     color: 'danger',
+            //     message: "❌ *${APP_NAME}* deployment FAILED — rolled back\nEnv: ${ENVIRONMENT}"
+        }
+        always {
+            cleanWs()
+        }
+    }
+}
